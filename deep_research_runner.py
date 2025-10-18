@@ -97,6 +97,8 @@ class DeepResearchRunner:
 
         while retry_count <= max_retries:
             try:
+                print(f"[Job {job_id}] Starting deep research...", flush=True)
+
                 # Create the deep research request using Responses API
                 stream = await asyncio.wait_for(
                     self.client.responses.create(
@@ -112,38 +114,52 @@ class DeepResearchRunner:
                 word_count = 0
                 buffer_filled = False
                 final_message_text = ""
+                event_count = 0
+                text_started = False
 
                 async for event in stream:
+                    event_count += 1
+
+                    # Log progress every 50 events
+                    if event_count % 50 == 0:
+                        print(f"[Job {job_id}] Processing event #{event_count}...", flush=True)
                     # Check if this job has been cancelled
                     if cancel_event.is_set():
                         return
 
                     # Handle different event types from Responses API
                     if hasattr(event, 'type'):
-                        # Handle web_search_call events for citations
-                        if event.type == 'web_search_call':
-                            if hasattr(event, 'action') and event.action.type == 'open_page':
-                                # Extract citation info when pages are opened
-                                if hasattr(event, 'result') and event.result:
-                                    url = getattr(event.result, 'url', '')
-                                    title = getattr(event.result, 'title', '')
+                        # Handle web_search_call events
+                        if event.type.startswith('response.web_search_call'):
+                            # Log web search activity
+                            if event.type == 'response.web_search_call.searching':
+                                if hasattr(event, 'query'):
+                                    print(f"[Job {job_id}] Searching: {event.query}", flush=True)
 
-                                    if url:
-                                        citation_obj = Citation(
-                                            job=job_id,
-                                            url=url,
-                                            title=title,
-                                            snippet='',
-                                            timestamp=time.time()
-                                        )
+                            elif event.type == 'response.web_search_call.completed':
+                                if hasattr(event, 'results'):
+                                    # Extract citations from search results
+                                    for result in event.results[:5]:  # Top 5 results
+                                        if hasattr(result, 'url'):
+                                            url = result.url
+                                            title = getattr(result, 'title', 'Untitled')
+                                            snippet = getattr(result, 'snippet', '')
 
-                                        # Deduplicate by URL
-                                        if citation_obj.url not in self.seen_urls:
-                                            self.seen_urls.add(citation_obj.url)
-                                            await output_queue.put(StreamEvent(
-                                                type=EventType.CITATION,
-                                                data=citation_obj
-                                            ))
+                                            citation_obj = Citation(
+                                                job=job_id,
+                                                url=url,
+                                                title=title,
+                                                snippet=snippet,
+                                                timestamp=time.time()
+                                            )
+
+                                            # Deduplicate by URL
+                                            if citation_obj.url not in self.seen_urls:
+                                                self.seen_urls.add(citation_obj.url)
+                                                await output_queue.put(StreamEvent(
+                                                    type=EventType.CITATION,
+                                                    data=citation_obj
+                                                ))
 
                         # Handle message content (the actual response text)
                         elif event.type == 'response.output_item.added':
@@ -199,9 +215,11 @@ class DeepResearchRunner:
                             if hasattr(event, 'delta'):
                                 # delta is a string directly, not an object
                                 text = event.delta
-
-                                print(f"Text: {text}")
                                 if text:
+                                    if not text_started:
+                                        text_started = True
+                                        print(f"[Job {job_id}] ✓ Text generation started at event #{event_count}", flush=True)
+
                                     final_message_text += text
 
                                     # Emit narrative chunk
@@ -221,6 +239,7 @@ class DeepResearchRunner:
 
                                                 if word_count >= 100:
                                                     buffer_filled = True
+                                                    print(f"[Job {job_id}] Collected 100 words for comparison", flush=True)
 
                 # Job completed successfully
                 return
